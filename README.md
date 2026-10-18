@@ -80,7 +80,8 @@ qBittorrent (VLAN IP)
 - On the **first port assignment**, it sets the **primary port** — this becomes qBittorrent's stable listening port for the session
 - When ProtonVPN rotates the external port (common with short leases), the script **accumulates** DNAT rules: all rotated ports forward to the primary port. qBit's listening port never changes
 - On every cycle, verifies qBit's actual listening port matches the primary port — catches pod/container restarts that reset to a stale value
-- If iptables rules disappear (Unifi rebuilds them on controller restart or UI changes), the script detects this and re-applies rules for **all known ports**
+- If iptables rules disappear (Unifi rebuilds them on controller restart or UI changes), the script re-applies rules for **all known ports**. Every rule is added only if an identical one is missing (`iptables -C`), and it's checked every cycle in both `nat` and `filter`, so a partial wipe is caught and nothing is ever duplicated
+- All iptables calls wait for the xtables lock (`-w 10`). UniFi holds it while it regenerates the firewall
 - No MASQUERADE — qBit's default route through the gateway handles return traffic, and preserving real peer source IPs prevents qBit from deduplicating all inbound connections as a single peer
 
 ## Resilience
@@ -89,7 +90,8 @@ qBittorrent (VLAN IP)
 |---|---|---|
 | Port changes | Yes | Adds new DNAT rules mapping to primary port (accumulates, doesn't replace) |
 | qBit pod/container restart | Yes | Detects port mismatch, re-pushes correct port |
-| Unifi rebuilds iptables | Yes | Detects missing rules, re-applies next cycle |
+| Unifi rebuilds iptables | Yes | Re-adds each missing rule next cycle (idempotent, no duplicates) |
+| xtables lock held by UniFi | Yes | `iptables -w 10` waits instead of failing |
 | Firmware updates | Yes | `/data/on_boot.d/` hook reinstalls the systemd unit |
 | VPN tunnel goes down | Yes | `natpmpc` fails gracefully, retries next cycle |
 | qBit WebUI unreachable | Yes | Logs error, retries login next cycle |
@@ -118,6 +120,7 @@ systemctl daemon-reload
 
 - **NAT-PMP failures:** Check `journalctl -u natpmp-qbit`. Usually means the VPN tunnel is down or the VPN server changed
 - **Firewall rules missing:** `iptables -t nat -L PREROUTING -n | grep natpmp` — if empty, the script will auto-recover on the next cycle
+- **Duplicate rules** (fixed): older versions called iptables without `-w`. While UniFi held the xtables lock, the "rules present?" check failed, the script decided the rules were missing and inserted a second copy, and the next add failed with exit 4 ("Another app is currently holding the xtables lock"), which restarted the service. Expect exactly one tcp and one udp DNAT and FORWARD rule per known port: `iptables -t nat -S PREROUTING | grep -c natpmp-qbit`
 - **qBit port not updating:** Verify qBit is reachable: `curl -I http://<QBIT_HOST>:8080` from the UDM
 - **Service not starting after reboot:** Check that `/data/on_boot.d/10-natpmp-qbit.sh` exists and is executable
 - **All peers show same IP:** You have MASQUERADE rules active. Check `iptables -t nat -L POSTROUTING -n | grep natpmp` — if present, remove them. This script intentionally avoids MASQUERADE

@@ -72,45 +72,56 @@ get_qbit_port() {
         | sed -n 's/.*"listen_port":\([0-9]*\).*/\1/p'
 }
 
+# Always wait for the xtables lock. UniFi holds it while it regenerates the
+# firewall; without -w a check fails (looks like "rules missing" -> duplicates)
+# and an add fails (exit 4 under set -e -> service restart).
+ipt() { iptables -w 10 "$@"; }
+
 # Remove all iptables rules tagged with our comment
 clear_fw_rules() {
-    local table chain pair
+    local table chain pair rule
     for pair in "nat:PREROUTING" "filter:FORWARD"; do
         table="${pair%%:*}"
         chain="${pair##*:}"
-        while true; do
-            num=$(iptables -t "$table" -L "$chain" -n --line-numbers 2>/dev/null \
-                  | grep "$IPTABLES_COMMENT" | head -1 | awk '{print $1}')
-            [ -n "$num" ] || break
-            iptables -t "$table" -D "$chain" "$num" 2>/dev/null
+        ipt -t "$table" -S "$chain" 2>/dev/null | grep -- "--comment $IPTABLES_COMMENT" \
+            | sed 's/^-A /-D /' | while read -r rule; do
+            # shellcheck disable=SC2086  # rule is an iptables -S line, split on purpose
+            ipt -t "$table" $rule 2>/dev/null || true
         done
     done
 }
 
-# Add DNAT + FORWARD rules for a single external port → qBit's primary port
+# Insert a rule unless an identical one already exists. Returns 0 if it added one.
+ensure_rule() {
+    local table="$1" chain="$2"
+    shift 2
+    if ipt -t "$table" -C "$chain" "$@" 2>/dev/null; then
+        return 1
+    fi
+    ipt -t "$table" -I "$chain" "$@"
+}
+
+# Ensure DNAT + FORWARD rules for a single external port → qBit's primary port.
+# Idempotent: safe to call every cycle, re-adds only what UniFi wiped.
 # No MASQUERADE — qBit's default route (via gateway) handles return traffic,
 # and preserving real peer IPs avoids qBit deduplicating all inbound as one peer.
 # Rules accumulate (not cleared) so all known ports stay forwarded.
 add_fw_rules() {
-    local ext_port="$1" int_port="$2"
+    local ext_port="$1" int_port="$2" added=0 proto
 
-    # DNAT: external port on WG tunnel → qBit's primary listening port
-    iptables -t nat -I PREROUTING -i "$WG_IFACE" -p tcp --dport "$ext_port" \
-        -j DNAT --to-destination "${QBIT_HOST}:${int_port}" \
-        -m comment --comment "$IPTABLES_COMMENT"
-    iptables -t nat -I PREROUTING -i "$WG_IFACE" -p udp --dport "$ext_port" \
-        -j DNAT --to-destination "${QBIT_HOST}:${int_port}" \
-        -m comment --comment "$IPTABLES_COMMENT"
+    for proto in tcp udp; do
+        # DNAT: external port on WG tunnel → qBit's primary listening port
+        ensure_rule nat PREROUTING -i "$WG_IFACE" -p "$proto" --dport "$ext_port" \
+            -m comment --comment "$IPTABLES_COMMENT" \
+            -j DNAT --to-destination "${QBIT_HOST}:${int_port}" && added=1
+        # FORWARD: allow WG -> VLAN (int_port since DNAT already translated)
+        ensure_rule filter FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -d "$QBIT_HOST" \
+            -p "$proto" --dport "$int_port" \
+            -m comment --comment "$IPTABLES_COMMENT" -j ACCEPT && added=1
+    done
 
-    # FORWARD: allow WG -> VLAN (int_port since DNAT already translated)
-    iptables -I FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -d "$QBIT_HOST" \
-        -p tcp --dport "$int_port" -j ACCEPT \
-        -m comment --comment "$IPTABLES_COMMENT"
-    iptables -I FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -d "$QBIT_HOST" \
-        -p udp --dport "$int_port" -j ACCEPT \
-        -m comment --comment "$IPTABLES_COMMENT"
-
-    log "Firewall rules added: external $ext_port -> qBit $int_port"
+    [ "$added" = 1 ] && log "Firewall rules added: external $ext_port -> qBit $int_port"
+    return 0
 }
 
 # Clean up firewall rules on exit
@@ -150,24 +161,23 @@ while true; do
         log "Primary port set: $PORT"
         clear_fw_rules
         add_fw_rules "$PORT" "$PORT"
-        if qbit_login; then
-            set_qbit_port "$PORT"
+        # Not fatal if qBit is down: the mismatch check below retries every cycle
+        if qbit_login && set_qbit_port "$PORT"; then
             log "Updated qBittorrent listening port to $PORT"
+        else
+            log "WARN: could not set qBittorrent port yet; will retry"
         fi
     elif is_known_port "$PORT"; then
-        # Known port rotated back — iptables rules already exist, nothing to do
-        # Just verify fw rules and qBit port haven't been lost
-        if ! iptables -t nat -L PREROUTING -n 2>/dev/null | grep -q "$IPTABLES_COMMENT"; then
-            log "Firewall rules missing, re-adding all known ports"
-            for p in $KNOWN_PORTS; do
-                add_fw_rules "$p" "$PRIMARY_PORT"
-            done
-        fi
+        # Known port rotated back — re-add any rules UniFi wiped (each rule is
+        # checked individually, so a partial wipe of nat or filter is caught too)
+        for p in $KNOWN_PORTS; do
+            add_fw_rules "$p" "$PRIMARY_PORT"
+        done
         if qbit_login; then
             ACTUAL=$(get_qbit_port)
             if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$PRIMARY_PORT" ]; then
                 log "qBit port mismatch ($ACTUAL != $PRIMARY_PORT), fixing"
-                set_qbit_port "$PRIMARY_PORT"
+                set_qbit_port "$PRIMARY_PORT" || log "WARN: qBit port fix failed; will retry"
             fi
         fi
     else
