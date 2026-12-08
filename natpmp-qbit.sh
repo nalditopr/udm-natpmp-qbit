@@ -77,8 +77,15 @@ get_qbit_port() {
 # and an add fails (exit 4 under set -e -> service restart).
 ipt() { iptables -w 10 "$@"; }
 
-# Remove all iptables rules tagged with our comment
-clear_fw_rules() {
+# Rules live in our own chains, reached by one comment-less jump from each
+# built-in chain (same pattern as NEXTDNS_REDIR). Tagged rules placed directly
+# in PREROUTING/FORWARD make ubios-udapi-server log "Found unexpected rule"
+# several times a second.
+NAT_CHAIN="NATPMP_QBIT"
+FWD_CHAIN="NATPMP_QBIT_FWD"
+
+# Remove rules left directly in the built-in chains by older versions
+clear_legacy_rules() {
     local table chain pair rule
     for pair in "nat:PREROUTING" "filter:FORWARD"; do
         table="${pair%%:*}"
@@ -89,6 +96,28 @@ clear_fw_rules() {
             ipt -t "$table" $rule 2>/dev/null || true
         done
     done
+}
+
+# Create our chains and their jumps if missing. Idempotent: run every cycle so
+# anything UniFi wipes during a firewall regeneration comes back.
+ensure_chains() {
+    ipt -t nat -N "$NAT_CHAIN" 2>/dev/null || true
+    ipt -t filter -N "$FWD_CHAIN" 2>/dev/null || true
+    ipt -t nat -C PREROUTING -i "$WG_IFACE" -j "$NAT_CHAIN" 2>/dev/null \
+        || ipt -t nat -I PREROUTING -i "$WG_IFACE" -j "$NAT_CHAIN"
+    ipt -t filter -C FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -j "$FWD_CHAIN" 2>/dev/null \
+        || ipt -t filter -I FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -j "$FWD_CHAIN"
+}
+
+# Remove everything we installed
+clear_fw_rules() {
+    clear_legacy_rules
+    ipt -t nat -D PREROUTING -i "$WG_IFACE" -j "$NAT_CHAIN" 2>/dev/null || true
+    ipt -t filter -D FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -j "$FWD_CHAIN" 2>/dev/null || true
+    ipt -t nat -F "$NAT_CHAIN" 2>/dev/null || true
+    ipt -t nat -X "$NAT_CHAIN" 2>/dev/null || true
+    ipt -t filter -F "$FWD_CHAIN" 2>/dev/null || true
+    ipt -t filter -X "$FWD_CHAIN" 2>/dev/null || true
 }
 
 # Insert a rule unless an identical one already exists. Returns 0 if it added one.
@@ -109,15 +138,14 @@ ensure_rule() {
 add_fw_rules() {
     local ext_port="$1" int_port="$2" added=0 proto
 
+    ensure_chains
     for proto in tcp udp; do
         # DNAT: external port on WG tunnel → qBit's primary listening port
-        ensure_rule nat PREROUTING -i "$WG_IFACE" -p "$proto" --dport "$ext_port" \
-            -m comment --comment "$IPTABLES_COMMENT" \
+        ensure_rule nat "$NAT_CHAIN" -p "$proto" --dport "$ext_port" \
             -j DNAT --to-destination "${QBIT_HOST}:${int_port}" && added=1
         # FORWARD: allow WG -> VLAN (int_port since DNAT already translated)
-        ensure_rule filter FORWARD -i "$WG_IFACE" -o "$VLAN_IFACE" -d "$QBIT_HOST" \
-            -p "$proto" --dport "$int_port" \
-            -m comment --comment "$IPTABLES_COMMENT" -j ACCEPT && added=1
+        ensure_rule filter "$FWD_CHAIN" -d "$QBIT_HOST" \
+            -p "$proto" --dport "$int_port" -j ACCEPT && added=1
     done
 
     [ "$added" = 1 ] && log "Firewall rules added: external $ext_port -> qBit $int_port"

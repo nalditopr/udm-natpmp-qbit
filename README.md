@@ -11,7 +11,7 @@ qBittorrent needs inbound connections for seeding, but it's behind a VPN. Proton
 A systemd service on the UDM that:
 
 1. Requests a NAT-PMP port from ProtonVPN every 45 seconds (60-second lease)
-2. Sets iptables DNAT+FORWARD rules to forward that port to qBittorrent
+2. Sets iptables DNAT+FORWARD rules (in its own `NATPMP_QBIT` / `NATPMP_QBIT_FWD` chains) to forward that port to qBittorrent
 3. Locks qBittorrent's listening port to the first assigned port (stable primary port)
 4. Accumulates firewall rules for all port rotations — all map to the primary port
 5. Re-syncs qBit's port if it restarts with a stale value
@@ -119,15 +119,16 @@ systemctl daemon-reload
 ## Troubleshooting
 
 - **NAT-PMP failures:** Check `journalctl -u natpmp-qbit`. Usually means the VPN tunnel is down or the VPN server changed
-- **Firewall rules missing:** `iptables -t nat -L PREROUTING -n | grep natpmp` — if empty, the script will auto-recover on the next cycle
-- **Duplicate rules** (fixed): older versions called iptables without `-w`. While UniFi held the xtables lock, the "rules present?" check failed, the script decided the rules were missing and inserted a second copy, and the next add failed with exit 4 ("Another app is currently holding the xtables lock"), which restarted the service. Expect exactly one tcp and one udp DNAT and FORWARD rule per known port: `iptables -t nat -S PREROUTING | grep -c natpmp-qbit`
+- **Firewall rules missing:** `iptables -t nat -S NATPMP_QBIT; iptables -S NATPMP_QBIT_FWD` — if empty, the script will auto-recover on the next cycle
+- **Duplicate rules** (fixed): older versions called iptables without `-w`. While UniFi held the xtables lock, the "rules present?" check failed, the script decided the rules were missing and inserted a second copy, and the next add failed with exit 4 ("Another app is currently holding the xtables lock"), which restarted the service. Expect exactly one tcp and one udp DNAT and FORWARD rule per known port: `iptables -t nat -S NATPMP_QBIT`
+- **"Found unexpected rule --comment 'natpmp-qbit'" flooding `/var/log/messages`** (fixed): older versions inserted comment-tagged rules directly into `PREROUTING` and `FORWARD`, and `ubios-udapi-server` logged each one several times a second (about 20,000 lines an hour). The rules now live in the script's own chains, `NATPMP_QBIT` (nat) and `NATPMP_QBIT_FWD` (filter), each reached by a single untagged jump. On start the script removes any tagged rules left by an older version
 - **qBit port not updating:** Verify qBit is reachable: `curl -I http://<QBIT_HOST>:8080` from the UDM
 - **Service not starting after reboot:** Check that `/data/on_boot.d/10-natpmp-qbit.sh` exists and is executable
 - **All peers show same IP:** You have MASQUERADE rules active. Check `iptables -t nat -L POSTROUTING -n | grep natpmp` — if present, remove them. This script intentionally avoids MASQUERADE
 - **Port keeps changing (flapping):** This is normal with short leases — the script handles it by accumulating DNAT rules. All rotated ports forward to the primary port. If qBit shows a different port than expected, wait one cycle for auto-correction
 - **Downloads stall after initial burst:** Check NAS/disk health. Run `dmesg | grep -i cifs` on the host — "stuck for 15 seconds" or "reconnect" messages indicate SMB mount timeouts. Reduce qBit concurrent writes (see Gotchas above)
 - **Port mismatch after qBit restart:** Wait up to `REFRESH_INTERVAL` seconds — the script auto-detects and corrects the mismatch. Check logs: `journalctl -u natpmp-qbit | grep mismatch`
-- **Verify end-to-end:** From the qBit host, confirm the listening port matches: `netstat -tlnp | grep qbittorrent`. From the UDM, confirm DNAT is set: `iptables -t nat -L PREROUTING -n | grep natpmp`
+- **Verify end-to-end:** From the qBit host, confirm the listening port matches: `netstat -tlnp | grep qbittorrent`. From the UDM, confirm DNAT is set: `iptables -t nat -S NATPMP_QBIT`
 
 ## Recommended qBittorrent Settings
 
